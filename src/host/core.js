@@ -996,11 +996,34 @@ export function createHost(ctx, config) {
     }
   }
 
+  /**
+   * 取工作区主目录，兼容两种宿主结构：
+   * - DSH 0.4 起：工作区只保存 defaultEnvironmentId，目录在
+   *   workspaceRegistry.environments.mainDirectory(id) 里；
+   * - 旧版：工作区对象直接带 path。
+   */
+  function workspaceMainDirectory(w) {
+    if (w && typeof w.path === 'string' && w.path !== '') return w.path
+    try {
+      const registry = wr()
+      const environmentId = w && w.defaultEnvironmentId
+      const environments = registry && registry.environments
+      if (environmentId && environments && typeof environments.mainDirectory === 'function') {
+        const directory = environments.mainDirectory(environmentId)
+        if (typeof directory === 'string' && directory !== '') return directory
+      }
+    } catch (err) {
+      console.error('[dsh-mobile] workspace main directory unavailable:', err && err.message)
+    }
+    return ''
+  }
+
   function toWorkspaceView(w) {
+    const path = workspaceMainDirectory(w)
     return {
       workspaceId: String(w.id),
-      path: w.path,
-      title: w.title || basename(w.path),
+      path,
+      title: w.title || (path ? basename(path) : ''),
       sessionIds: [...(w.sessionIds || [])],
       createdAt: w.createdAt,
       updatedAt: w.updatedAt,
@@ -3345,6 +3368,7 @@ export function createHost(ctx, config) {
         const workspaces = registry && typeof registry.list === 'function' ? registry.list() : []
         const workspace = workspaces.find((item) => String(item.id) === workspaceId)
         if (!workspace) return { ok: false, error: { code: 'not-found', message: '工作区不存在' } }
+        const workspaceDirectory = workspaceMainDirectory(workspace)
         const sessionIds = Array.isArray(workspace.sessionIds) ? [...workspace.sessionIds] : []
         const purged = []
         const skipped = []
@@ -3359,10 +3383,13 @@ export function createHost(ctx, config) {
           }
         }
         if (payload.deleteWorkspaceFiles === true) {
-          if (String(payload.confirmPath || '') !== String(workspace.path || '')) {
+          if (workspaceDirectory === '') {
+            return { ok: false, error: { code: 'unavailable', message: '无法读取工作区目录，已拒绝删除' }, value: { purged, skipped, failed } }
+          }
+          if (String(payload.confirmPath || '') !== workspaceDirectory) {
             return { ok: false, error: { code: 'confirm-mismatch', message: '确认路径与工作区路径不一致' }, value: { purged, skipped, failed } }
           }
-          const deleted = purgeWorkspaceDir(workspace.path, { pluginDir: __dirname })
+          const deleted = purgeWorkspaceDir(workspaceDirectory, { pluginDir: __dirname })
           if (!deleted.ok) return { ok: false, error: deleted.error, value: { purged, skipped, failed } }
         }
         const controller = wc()
