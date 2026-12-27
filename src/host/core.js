@@ -875,9 +875,9 @@ export function createHost(ctx, config) {
   /**
    * readHistoryAs：取一页历史，并在「加载更早」时把窗口对齐到 turn 起点。
    *
-   * `controller.page({ beforeSeq, maxMessages })` 是按消息/条数切窗的 —— 它不认识 turn
-   * 边界，所以「加载更早」取到的窗口经常落在某一轮的中间（首条是 assistant/message，
-   * 甚至落在一段 reasoning 后面），手机上渲染出来就是顶部半截思考折叠。
+   * `controller.events({ beforeSeq, maxMessages })`（旧版名 `controller.page`）是按消息/条数
+   * 切窗的 —— 它不认识 turn 边界，所以「加载更早」取到的窗口经常落在某一轮的中间
+   * （首条是 assistant/message，甚至落在一段 reasoning 后面），手机上渲染出来就是顶部半截思考折叠。
    */
   async function readHistoryAs(beforeSeq, maxMessages, address) {
     const controller = sc()
@@ -899,8 +899,14 @@ export function createHost(ctx, config) {
     if (cursor === undefined) return { events: [], hasMore: false }
 
     const limit = Math.max(1, Math.min(Number(maxMessages) || 50, 200))
+    // DSH 0.4 把分页读取从 sessionController.page 改名为 events，请求/响应形状不变。
+    const readPage = (request, pageSignal) => {
+      if (typeof controller.events === 'function') return controller.events(request, pageSignal)
+      if (typeof controller.page === 'function') return controller.page(request, pageSignal)
+      throw new Error('会话历史接口不可用：sessionController.events / page 均不存在')
+    }
     const pageWindow = async (seq) => {
-      const page = await controller.page(
+      const page = await readPage(
         {
           address,
           throughSeq: cursor,
@@ -3274,7 +3280,16 @@ export function createHost(ctx, config) {
         return { ok: true, value: { sessionId: value.sessionId, ...(value.agentPreset ? { agentPreset: value.agentPreset } : {}) } }
       }
       case 'session.models': {
-        const catalog = await controller.modelCatalog()
+        // DSH 0.4 把模型目录从 sessionController.modelCatalog() 移到 modelController.catalog()。
+        let catalog
+        const modelController = hostService('modelController')
+        if (modelController && typeof modelController.catalog === 'function') {
+          catalog = await modelController.catalog()
+        } else if (typeof controller.modelCatalog === 'function') {
+          catalog = await controller.modelCatalog()
+        } else {
+          return { ok: false, error: { code: 'unavailable', message: '模型目录服务不可用' } }
+        }
         const hidden = new Set((Array.isArray(cfg.hiddenModels) ? cfg.hiddenModels : []).map(String))
         // 手机端不展示模型英文简介：bundle 会在模型名下方渲染 description。
         const groups = (catalog.groups || [])
@@ -3324,8 +3339,24 @@ export function createHost(ctx, config) {
         return { ok: true, value: { accepted: true } }
       }
       case 'session.search': {
-        const value = await controller.search({ query: payload.query }, new AbortController().signal)
-        return { ok: true, value: { items: value.items || [], hasMore: !!value.hasMore } }
+        const query = String(payload.query || '')
+        const signal = new AbortController().signal
+        // DSH 0.4 用 searchStream 返回 matches… / done 帧；旧版有 unary search。
+        if (typeof controller.searchStream === 'function') {
+          const items = []
+          let hasMore = false
+          for await (const frame of controller.searchStream({ query }, signal)) {
+            if (!frame || typeof frame !== 'object') continue
+            if (frame.type === 'matches' && Array.isArray(frame.items)) items.push(...frame.items)
+            else if (frame.type === 'done') hasMore = !!frame.hasMore
+          }
+          return { ok: true, value: { items, hasMore } }
+        }
+        if (typeof controller.search === 'function') {
+          const value = await controller.search({ query }, signal)
+          return { ok: true, value: { items: value.items || [], hasMore: !!value.hasMore } }
+        }
+        return { ok: false, error: { code: 'unavailable', message: '会话搜索接口不可用' } }
       }
       case 'workspace.list': {
         const items = (wr() ? wr().list() : []).map(toWorkspaceView)
