@@ -247,6 +247,8 @@ window.__ModuleLoader__.load({
 .dm-qrWrap { flex: 1; display: flex; justify-content: center; padding: 4px 0; }
 .dm-qrCard { padding: 8px; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l1); background: #ffffff; }
 .dm-scanHint { text-align: center; margin: 8px 0 0; }
+.dm-pairCode { text-align: center; margin: 6px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+.dm-pairCodeValue { margin-left: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 600; letter-spacing: 1px; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
 .dm-pageTools { justify-content: center; margin-top: 10px; }
 .dm-pageActions { margin-top: 20px; }
 .dm-navRow { display: flex; justify-content: flex-end; margin-top: 16px; }
@@ -487,8 +489,17 @@ window.__ModuleLoader__.load({
             setStatus(j)
             // 域名输入框：用户正在编辑时不要被轮询覆盖。
             if (!domainEdited.current) setDomainDraft((j.addresses && j.addresses.publicBase) || '')
-            // 宿主端已有待配对码时同步显示（例如另一处生成）。
-            if (j.pending) setCode((cur) => cur ?? { code: j.pending.code, expiresAt: j.pending.expiresAt })
+            // 配对码只以宿主当前的 pending 为准：下方数字和二维码同源更新；
+            // 不接受更早请求带回来的旧码（expiresAt 更早），过期后清空以自动重取。
+            setCode((cur) => {
+              if (j.pending) {
+                const next = { code: String(j.pending.code || ''), expiresAt: j.pending.expiresAt }
+                if (!cur) return next
+                if (cur.code === next.code && cur.expiresAt === next.expiresAt) return cur
+                return next.expiresAt >= cur.expiresAt ? next : cur
+              }
+              return cur && cur.expiresAt <= Date.now() ? null : cur
+            })
           })
           .catch(() => {})
       }, [])
@@ -579,7 +590,7 @@ window.__ModuleLoader__.load({
       // 「清除」只在用户自己填过域名时出现；没填时 publicBase 来自 profile 配置，
       // 清掉只会回到配置值，按钮会误导。
       const hasDomainOverride = addrs.publicBaseCustom === true
-      // 二维码内部仍用 6 位配对码拼 ?code=，但它不再作为 UI 概念出现。
+      // 二维码里的 ?code= 与下方显示的数字共用同一个 pairingCode。
       const pairingCode = code ? String(code.code || '') : ''
       const candidates = [...lanBases, ...(publicBase ? [publicBase] : [])]
       // 默认选中规则（用户口径）：配了公网地址 → 默认公网（在家在外都能连）；
@@ -594,7 +605,7 @@ window.__ModuleLoader__.load({
       // 全部解释性文字都收进标题旁的 (?)：正文只留步骤标题与最必要的一行。
       // 所有解释都收在这里；正文只保留步骤必要的两行字。
       const HELP_TEXT = [
-        '扫码即连：手机扫码后自动配对，无需输入配对码。',
+        '扫码即连：手机扫码后自动配对；也可以手动输入二维码下方的配对码。',
         '扫不开 / 没反应：多半是手机与电脑不在同一网络（例如电脑有线、手机用流量），把手机接到同一 Wi-Fi，或选择「公网」。',
         '公网地址需要一条反向代理 / 隧道（frp、Cloudflare Tunnel、Tailscale 均可）。',
       ].join(' ')
@@ -750,7 +761,11 @@ window.__ModuleLoader__.load({
               : h('p', { className: 'dm-muted' }, activeBase ? '正在生成二维码…' : '先设置公网域名，或连接局域网后自动生成二维码'),
           ),
         ),
-        h('p', { className: 'dm-scanHint' }, '扫码后自动配对，无需输入配对码'),
+        pairingCode && activeBase
+          ? h('p', { className: 'dm-pairCode', 'data-pair-code': pairingCode, 'aria-live': 'polite' },
+              '配对码：', h('span', { className: 'dm-pairCodeValue' }, pairingCode))
+          : null,
+        h('p', { className: 'dm-scanHint' }, '扫码自动配对；也可在手机页面手动输入配对码'),
         h('div', { className: 'dm-pageTools' },
           h('button', {
             type: 'button',
@@ -808,8 +823,7 @@ window.__ModuleLoader__.load({
       }, [publicBase])
 
       useEffect(() => {
-        // 二维码内部依赖 ?code=：状态里没有码时静默取一次；配对码不再作为
-        // UI 概念出现（宿主默认是固定码，取一次即可长期有效）。
+        // 没有码（首次进入或刚过期）时静默取一次。二维码与下方配对码共用 code 状态。
         if (!code && !issuing) issue()
       }, [code, issuing])
 

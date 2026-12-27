@@ -875,9 +875,9 @@ export function createHost(ctx, config) {
   /**
    * readHistoryAs：取一页历史，并在「加载更早」时把窗口对齐到 turn 起点。
    *
-   * `controller.page({ beforeSeq, maxMessages })` 是按消息/条数切窗的 —— 它不认识 turn
-   * 边界，所以「加载更早」取到的窗口经常落在某一轮的中间（首条是 assistant/message，
-   * 甚至落在一段 reasoning 后面），手机上渲染出来就是顶部半截思考折叠。
+   * `controller.events({ beforeSeq, maxMessages })`（旧版名 `controller.page`）是按消息/条数
+   * 切窗的 —— 它不认识 turn 边界，所以「加载更早」取到的窗口经常落在某一轮的中间
+   * （首条是 assistant/message，甚至落在一段 reasoning 后面），手机上渲染出来就是顶部半截思考折叠。
    */
   async function readHistoryAs(beforeSeq, maxMessages, address) {
     const controller = sc()
@@ -899,8 +899,14 @@ export function createHost(ctx, config) {
     if (cursor === undefined) return { events: [], hasMore: false }
 
     const limit = Math.max(1, Math.min(Number(maxMessages) || 50, 200))
+    // DSH 0.4 把分页读取从 sessionController.page 改名为 events，请求/响应形状不变。
+    const readPage = (request, pageSignal) => {
+      if (typeof controller.events === 'function') return controller.events(request, pageSignal)
+      if (typeof controller.page === 'function') return controller.page(request, pageSignal)
+      throw new Error('会话历史接口不可用：sessionController.events / page 均不存在')
+    }
     const pageWindow = async (seq) => {
-      const page = await controller.page(
+      const page = await readPage(
         {
           address,
           throughSeq: cursor,
@@ -996,11 +1002,34 @@ export function createHost(ctx, config) {
     }
   }
 
+  /**
+   * 取工作区主目录，兼容两种宿主结构：
+   * - DSH 0.4 起：工作区只保存 defaultEnvironmentId，目录在
+   *   workspaceRegistry.environments.mainDirectory(id) 里；
+   * - 旧版：工作区对象直接带 path。
+   */
+  function workspaceMainDirectory(w) {
+    if (w && typeof w.path === 'string' && w.path !== '') return w.path
+    try {
+      const registry = wr()
+      const environmentId = w && w.defaultEnvironmentId
+      const environments = registry && registry.environments
+      if (environmentId && environments && typeof environments.mainDirectory === 'function') {
+        const directory = environments.mainDirectory(environmentId)
+        if (typeof directory === 'string' && directory !== '') return directory
+      }
+    } catch (err) {
+      console.error('[dsh-mobile] workspace main directory unavailable:', err && err.message)
+    }
+    return ''
+  }
+
   function toWorkspaceView(w) {
+    const path = workspaceMainDirectory(w)
     return {
       workspaceId: String(w.id),
-      path: w.path,
-      title: w.title || basename(w.path),
+      path,
+      title: w.title || (path ? basename(path) : ''),
       sessionIds: [...(w.sessionIds || [])],
       createdAt: w.createdAt,
       updatedAt: w.updatedAt,
@@ -3251,7 +3280,16 @@ export function createHost(ctx, config) {
         return { ok: true, value: { sessionId: value.sessionId, ...(value.agentPreset ? { agentPreset: value.agentPreset } : {}) } }
       }
       case 'session.models': {
-        const catalog = await controller.modelCatalog()
+        // DSH 0.4 把模型目录从 sessionController.modelCatalog() 移到 modelController.catalog()。
+        let catalog
+        const modelController = hostService('modelController')
+        if (modelController && typeof modelController.catalog === 'function') {
+          catalog = await modelController.catalog()
+        } else if (typeof controller.modelCatalog === 'function') {
+          catalog = await controller.modelCatalog()
+        } else {
+          return { ok: false, error: { code: 'unavailable', message: '模型目录服务不可用' } }
+        }
         const hidden = new Set((Array.isArray(cfg.hiddenModels) ? cfg.hiddenModels : []).map(String))
         // 手机端不展示模型英文简介：bundle 会在模型名下方渲染 description。
         const groups = (catalog.groups || [])
@@ -3301,8 +3339,24 @@ export function createHost(ctx, config) {
         return { ok: true, value: { accepted: true } }
       }
       case 'session.search': {
-        const value = await controller.search({ query: payload.query }, new AbortController().signal)
-        return { ok: true, value: { items: value.items || [], hasMore: !!value.hasMore } }
+        const query = String(payload.query || '')
+        const signal = new AbortController().signal
+        // DSH 0.4 用 searchStream 返回 matches… / done 帧；旧版有 unary search。
+        if (typeof controller.searchStream === 'function') {
+          const items = []
+          let hasMore = false
+          for await (const frame of controller.searchStream({ query }, signal)) {
+            if (!frame || typeof frame !== 'object') continue
+            if (frame.type === 'matches' && Array.isArray(frame.items)) items.push(...frame.items)
+            else if (frame.type === 'done') hasMore = !!frame.hasMore
+          }
+          return { ok: true, value: { items, hasMore } }
+        }
+        if (typeof controller.search === 'function') {
+          const value = await controller.search({ query }, signal)
+          return { ok: true, value: { items: value.items || [], hasMore: !!value.hasMore } }
+        }
+        return { ok: false, error: { code: 'unavailable', message: '会话搜索接口不可用' } }
       }
       case 'workspace.list': {
         const items = (wr() ? wr().list() : []).map(toWorkspaceView)
@@ -3345,6 +3399,7 @@ export function createHost(ctx, config) {
         const workspaces = registry && typeof registry.list === 'function' ? registry.list() : []
         const workspace = workspaces.find((item) => String(item.id) === workspaceId)
         if (!workspace) return { ok: false, error: { code: 'not-found', message: '工作区不存在' } }
+        const workspaceDirectory = workspaceMainDirectory(workspace)
         const sessionIds = Array.isArray(workspace.sessionIds) ? [...workspace.sessionIds] : []
         const purged = []
         const skipped = []
@@ -3359,10 +3414,13 @@ export function createHost(ctx, config) {
           }
         }
         if (payload.deleteWorkspaceFiles === true) {
-          if (String(payload.confirmPath || '') !== String(workspace.path || '')) {
+          if (workspaceDirectory === '') {
+            return { ok: false, error: { code: 'unavailable', message: '无法读取工作区目录，已拒绝删除' }, value: { purged, skipped, failed } }
+          }
+          if (String(payload.confirmPath || '') !== workspaceDirectory) {
             return { ok: false, error: { code: 'confirm-mismatch', message: '确认路径与工作区路径不一致' }, value: { purged, skipped, failed } }
           }
-          const deleted = purgeWorkspaceDir(workspace.path, { pluginDir: __dirname })
+          const deleted = purgeWorkspaceDir(workspaceDirectory, { pluginDir: __dirname })
           if (!deleted.ok) return { ok: false, error: deleted.error, value: { purged, skipped, failed } }
         }
         const controller = wc()
